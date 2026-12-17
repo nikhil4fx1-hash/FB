@@ -3,11 +3,11 @@
 കുട്ടേട്ടൻ - Facebook auto news poster bot
 -------------------------------------------
 ഒഴുക്ക്:
- 1. Google News (മലയാളം) RSS -> ട്രെൻഡിങ് തലക്കെട്ടുകൾ
- 2. Gemini (Google Search ഗ്രൗണ്ടിംഗ്) -> വിഷയം തിരഞ്ഞെടുത്ത് JSON പോസ്റ്റ്
- 3. ഇമേജ്: ഏറ്റവും ചേരുന്നത് ആദ്യം, ഇല്ലെങ്കിൽ അടുത്തത് (IMAGE_ORDER)
- 4. ഇമേജ് ഒന്നും കിട്ടിയില്ലെങ്കിലും ഭംഗിയുള്ള ഡിസൈൻ ബാക്ക്ഗ്രൗണ്ട് (കറുപ്പ് സ്ക്രീൻ വരില്ല)
- 5. പോസ്റ്റർ + ക്യാപ്ഷൻ -> Facebook Page
+1. Google News (മലയാളം) RSS -> ട്രെൻഡിങ് തലക്കെട്ടുകൾ
+2. Gemini (Google Search ഗ്രൗണ്ടിംഗ്) -> വിഷയം തിരഞ്ഞെടുത്ത് JSON പോസ്റ്റ്
+3. ഇമേജ്: ഏറ്റവും ചേരുന്നത് ആദ്യം, ഇല്ലെങ്കിൽ അടുത്തത് (IMAGE_ORDER)
+4. ഇമേജ് ഒന്നും കിട്ടിയില്ലെങ്കിലും ഭംഗിയുള്ള ഡിസൈൻ ബാക്ക്ഗ്രൗണ്ട് (കറുപ്പ് സ്ക്രീൻ വരില്ല)
+5. പോസ്റ്റർ + ക്യാപ്ഷൻ -> Facebook Page
 
 ENV വേരിയബിളുകൾ:
   GEMINI_API_KEY        (നിർബന്ധം)
@@ -28,6 +28,7 @@ import os
 import random
 import re
 import sys
+import traceback
 import urllib.parse
 from io import BytesIO
 
@@ -83,8 +84,10 @@ def ensure_font():
                 with open(FONT_FILE, "wb") as f:
                     f.write(r.content)
                 return FONT_FILE
+            else:
+                print(f"[Font Warning] URL: {url} | Status: {r.status_code} | Size: {len(r.content)}")
         except Exception as e:
-            print("Font download error:", e)
+            print(f"[Font Error] Download failed from {url}: {e}")
     print("!! മലയാളം ഫോണ്ട് കിട്ടിയില്ല. MalayalamFont.ttf (Noto Sans Malayalam Bold) ഫോൾഡറിൽ ഇടുക.")
     return None
 
@@ -118,11 +121,16 @@ def get_trending_topics():
     for f in feeds:
         try:
             r = requests.get(f, headers=HEADERS, timeout=30)
+            if r.status_code != 200:
+                print(f"[RSS Error] HTTP {r.status_code} for {f}")
+                continue
             feed = feedparser.parse(r.content)
             titles += [e.title for e in feed.entries[:6]]
         except Exception as e:
-            print("Feed error:", e)
-    return list(dict.fromkeys(titles))
+            print(f"[RSS Exception] {f} -> {e}")
+    unique_titles = list(dict.fromkeys(titles))
+    print(f"ആകെ {len(unique_titles)} വാർത്താ തലക്കെട്ടുകൾ കിട്ടി.")
+    return unique_titles
 
 
 def load_posted():
@@ -137,8 +145,8 @@ def save_posted(items):
     try:
         with open(POSTED_FILE, "w", encoding="utf-8") as f:
             json.dump(items[-50:], f, ensure_ascii=False)
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[Save Posted Error] {e}")
 
 
 # ---------- 2. Gemini (ടെക്സ്റ്റ്) ----------
@@ -146,12 +154,16 @@ def get_available_models():
     url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
     names = []
     try:
-        data = requests.get(url, timeout=30).json()
+        r = requests.get(url, timeout=30)
+        if r.status_code != 200:
+            print(f"[Gemini Model List Error] HTTP {r.status_code}: {r.text}")
+            return names
+        data = r.json()
         for m in data.get("models", []):
             if "generateContent" in m.get("supportedGenerationMethods", []):
                 names.append(m["name"].split("/")[-1])
     except Exception as e:
-        print("Model Fetch Error:", e)
+        print(f"[Gemini Model Fetch Exception] {e}")
     return names
 
 
@@ -162,6 +174,7 @@ def pick_text_models():
     good.sort(reverse=True)
     if GEMINI_MODEL:
         good = [GEMINI_MODEL] + [m for m in good if m != GEMINI_MODEL]
+    print("തിരഞ്ഞെടുത്ത Gemini മോഡലുകൾ:", good[:5])
     return good
 
 
@@ -201,19 +214,25 @@ caption എഴുതേണ്ട രീതി:
 
 
 def extract_json(text):
+    cleaned = re.sub(r"```json\s*|\s*```", "", text).strip()
+    try:
+        return json.loads(cleaned)
+    except Exception:
+        pass
     m = re.search(r"\{.*\}", text, re.DOTALL)
     if not m:
         return None
     try:
         return json.loads(m.group(0))
-    except Exception:
+    except Exception as e:
+        print(f"[JSON Parse Error] {e}\nRaw text snippet: {text[:400]}")
         return None
 
 
 def get_post_content(topics, posted):
     models = pick_text_models()
     if not models:
-        print("Gemini മോഡലുകൾ കിട്ടിയില്ല (API key പരിശോധിക്കുക).")
+        print("[ERROR] Gemini മോഡലുകൾ കിട്ടിയില്ല (GEMINI_API_KEY ശരിയാണോ എന്ന് പരിശോധിക്കുക).")
         return None
     prompt = PROMPT.format(topics="\n".join(topics), posted="\n".join(posted[-15:]) or "ഒന്നുമില്ല")
 
@@ -226,14 +245,24 @@ def get_post_content(topics, posted):
                 body["tools"] = [{"google_search": {}}]
             try:
                 print(f"{model} (search={use_search}) ഉപയോഗിച്ച് പോസ്റ്റ് തയ്യാറാക്കുന്നു...")
-                res = requests.post(url, json=body, timeout=120).json()
-                parts = res["candidates"][0]["content"]["parts"]
+                resp = requests.post(url, json=body, timeout=120)
+                if resp.status_code != 200:
+                    print(f"[Gemini API Error] {model} (search={use_search}) | HTTP {resp.status_code} | Response: {resp.text[:500]}")
+                    continue
+                res = resp.json()
+                candidates = res.get("candidates")
+                if not candidates:
+                    print(f"[Gemini Empty Candidates] {model}: {json.dumps(res, ensure_ascii=False)[:500]}")
+                    continue
+                parts = candidates[0].get("content", {}).get("parts", [])
                 text = "".join(p.get("text", "") for p in parts)
                 data = extract_json(text)
                 if data and all(data.get(k) for k in ("headline", "caption", "highlight")):
                     return data
+                else:
+                    print(f"[Gemini Incomplete JSON] {model} (search={use_search}) -> Keys found: {list(data.keys()) if data else 'None'}")
             except Exception as e:
-                print("Gemini error:", e)
+                print(f"[Gemini Exception] {model} (search={use_search}): {e}")
     return None
 
 
@@ -274,6 +303,9 @@ def src_commons(data):
             "action": "query", "format": "json", "generator": "search", "gsrnamespace": 6,
             "gsrsearch": q + " filetype:bitmap", "gsrlimit": 15, "prop": "imageinfo",
             "iiprop": "url|mime|extmetadata", "iiurlwidth": 1400})
+        if r.status_code != 200:
+            print(f"[Commons Error] HTTP {r.status_code}")
+            return None
         pages = list(((r.json().get("query") or {}).get("pages") or {}).values())
         random.shuffle(pages)
         for p in pages:
@@ -289,7 +321,7 @@ def src_commons(data):
                 LAST_CREDIT["text"] = f"\n\n📷 {artist or 'Wikimedia Commons'} / {lic} (Wikimedia Commons)"
                 return img
     except Exception as e:
-        print("Commons error:", e)
+        print(f"[Commons Exception] {e}")
     return None
 
 
@@ -301,7 +333,7 @@ def src_openverse(data):
         r = requests.get("https://api.openverse.org/v1/images/", headers=API_HEADERS, timeout=25,
                          params={"q": q, "license_type": "commercial", "page_size": 20, "mature": "false"})
         if r.status_code != 200:
-            print("Openverse status:", r.status_code)
+            print(f"[Openverse Error] HTTP {r.status_code}")
             return None
         results = r.json().get("results", [])
         random.shuffle(results)
@@ -316,7 +348,7 @@ def src_openverse(data):
                     LAST_CREDIT["text"] = f"\n\n📷 {item.get('creator') or 'Unknown'} / CC {lic.upper()} (Openverse)"
                 return img
     except Exception as e:
-        print("Openverse error:", e)
+        print(f"[Openverse Exception] {e}")
     return None
 
 
@@ -332,9 +364,13 @@ def src_gemini(data):
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
         try:
             print("Gemini ഇമേജ്:", model)
-            res = requests.post(url, timeout=120, json={
+            resp = requests.post(url, timeout=120, json={
                 "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]}}).json()
+                "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]}})
+            if resp.status_code != 200:
+                print(f"[Gemini Image Error] {model} | HTTP {resp.status_code}: {resp.text[:300]}")
+                continue
+            res = resp.json()
             for part in res["candidates"][0]["content"]["parts"]:
                 inline = part.get("inlineData") or part.get("inline_data")
                 if inline:
@@ -343,7 +379,7 @@ def src_gemini(data):
                         LAST_CREDIT["text"] = ""
                         return img
         except Exception as e:
-            print("Gemini image error:", e)
+            print(f"[Gemini Image Exception] {model}: {e}")
     return None
 
 
@@ -354,7 +390,10 @@ def src_pexels(data):
     try:
         r = requests.get("https://api.pexels.com/v1/search", headers={"Authorization": PEXELS_API_KEY},
                          params={"query": q, "per_page": 15}, timeout=20)
-        photos = r.json().get("photos", []) if r.status_code == 200 else []
+        if r.status_code != 200:
+            print(f"[Pexels Error] HTTP {r.status_code}: {r.text[:200]}")
+            return None
+        photos = r.json().get("photos", [])
         random.shuffle(photos)
         for p in photos[:8]:
             content = download(p["src"]["large2x"])
@@ -363,7 +402,7 @@ def src_pexels(data):
                 LAST_CREDIT["text"] = ""
                 return img
     except Exception as e:
-        print("Pexels error:", e)
+        print(f"[Pexels Exception] {e}")
     return None
 
 
@@ -375,7 +414,10 @@ def src_pixabay(data):
         r = requests.get("https://pixabay.com/api/", timeout=20, params={
             "key": PIXABAY_API_KEY, "q": q, "image_type": "photo", "safesearch": "true",
             "per_page": 20, "min_width": 800})
-        hits = r.json().get("hits", []) if r.status_code == 200 else []
+        if r.status_code != 200:
+            print(f"[Pixabay Error] HTTP {r.status_code}: {r.text[:200]}")
+            return None
+        hits = r.json().get("hits", [])
         random.shuffle(hits)
         for h in hits[:8]:
             content = download(h["largeImageURL"])
@@ -384,7 +426,7 @@ def src_pixabay(data):
                 LAST_CREDIT["text"] = ""
                 return img
     except Exception as e:
-        print("Pixabay error:", e)
+        print(f"[Pixabay Exception] {e}")
     return None
 
 
@@ -409,7 +451,7 @@ def src_bing(data):
                     LAST_CREDIT["text"] = ""
                     return img
         except Exception as e:
-            print("Bing error:", e)
+            print(f"[Bing Exception] {e}")
     return None
 
 
@@ -434,7 +476,7 @@ def fetch_image(data):
         try:
             img = fn(data)
         except Exception as e:
-            print(name, "error:", e)
+            print(f"[Image Source Error] {name}: {e}")
             img = None
         if img:
             print("ഇമേജ് കിട്ടി:", name)
@@ -583,24 +625,39 @@ def make_poster(photo, headline, highlight, tag):
 
     path = "fb_post.jpg"
     img.save(path, quality=95)
+    print(f"പോസ്റ്റർ സേവ് ചെയ്തു: {path}")
     return path
 
 
 # ---------- 5. ഫേസ്ബുക്ക് ----------
 def post_to_facebook(image_path, caption):
-    print("ഫേസ്ബുക്കിലേക്ക് പോസ്റ്റ് ചെയ്യുന്നു...")
+    print(f"\nഫേസ്ബുക്കിലേക്ക് പോസ്റ്റ് ചെയ്യുന്നു (Graph API {FB_API_VERSION})...")
     url = f"https://graph.facebook.com/{FB_API_VERSION}/me/photos"
     try:
         with open(image_path, "rb") as f:
-            r = requests.post(url, data={"caption": caption, "access_token": FB_PAGE_ACCESS_TOKEN},
-                              files={"source": f}, timeout=120)
-        return r.json()
+            r = requests.post(
+                url,
+                data={"caption": caption, "access_token": FB_PAGE_ACCESS_TOKEN},
+                files={"source": f},
+                timeout=120,
+            )
+        print(f"[FB HTTP Status]: {r.status_code}")
+        try:
+            data = r.json()
+        except Exception:
+            data = {"error": f"Non-JSON response from Facebook: {r.text}"}
+        return r.status_code, data
     except Exception as e:
-        return {"error": f"Connection error: {e}"}
+        traceback.print_exc()
+        return 0, {"error": f"Connection error: {e}"}
 
 
 def main():
-    print("സ്ക്രിപ്റ്റ് തുടങ്ങി...")
+    print("========================================")
+    print("കുട്ടേട്ടൻ Facebook Auto Poster തുടങ്ങി...")
+    print(f"DRY_RUN={DRY_RUN} | POSTER_TEST={POSTER_TEST} | FB_API_VERSION={FB_API_VERSION}")
+    print("========================================")
+
     if not features.check("raqm"):
         print("!! libraqm ഇല്ല - മലയാളം കൂട്ടക്ഷരങ്ങൾ പൊട്ടിപ്പോകും. "
               "apt-get install -y libraqm0 libfribidi0 libharfbuzz0b")
@@ -613,16 +670,24 @@ def main():
         print("ടെസ്റ്റ് പോസ്റ്റർ സേവ് ചെയ്തു:", path)
         return
 
+    # ENV പരിശോധന
+    if not GEMINI_API_KEY:
+        print("[FATAL ERROR] GEMINI_API_KEY സെറ്റ് ചെയ്തിട്ടില്ല! GitHub Secrets പരിശോധിക്കുക.")
+        sys.exit(1)
+    if not DRY_RUN and not FB_PAGE_ACCESS_TOKEN:
+        print("[FATAL ERROR] FB_PAGE_ACCESS_TOKEN സെറ്റ് ചെയ്തിട്ടില്ല! GitHub Secrets പരിശോധിക്കുക.")
+        sys.exit(1)
+
     topics = get_trending_topics()
     if not topics:
-        print("വാർത്തകൾ കിട്ടിയില്ല.")
-        return
-    posted = load_posted()
+        print("[FATAL ERROR] Google News RSS-ൽ നിന്ന് വാർത്തകൾ കിട്ടിയില്ല.")
+        sys.exit(1)
 
+    posted = load_posted()
     data = get_post_content(topics, posted)
     if not data:
-        print("പോസ്റ്റ് തയ്യാറാക്കാൻ കഴിഞ്ഞില്ല.")
-        return
+        print("[FATAL ERROR] Gemini-യിൽ നിന്ന് പോസ്റ്റ് തയ്യാറാക്കാൻ കഴിഞ്ഞില്ല.")
+        sys.exit(1)
 
     print("\nഹെഡ്‌ലൈൻ:", data["headline"])
     print("ഹൈലൈറ്റ്:", data["highlight"])
@@ -632,15 +697,27 @@ def main():
     caption = data["caption"] + LAST_CREDIT["text"]
 
     if DRY_RUN:
-        print("DRY_RUN: പോസ്റ്റ് ചെയ്തില്ല. fb_post.jpg പരിശോധിക്കുക.\n\nക്യാപ്ഷൻ:\n", caption)
+        print("DRY_RUN=1 ആയതിനാൽ ഫേസ്ബുക്കിൽ പോസ്റ്റ് ചെയ്തില്ല. fb_post.jpg പരിശോധിക്കുക.\n\nക്യാപ്ഷൻ:\n", caption)
         return
 
-    res = post_to_facebook(path, caption)
-    print("ഫേസ്ബുക്ക് മറുപടി:", res)
+    status_code, res = post_to_facebook(path, caption)
+    print("\nഫേസ്ബുക്ക് പൂർണ്ണ മറുപടി:")
+    print(json.dumps(res, indent=2, ensure_ascii=False))
 
-    if "id" in res or "post_id" in res:
+    if status_code == 200 and ("id" in res or "post_id" in res):
+        print("\n✅ SUCCESS: ഫേസ്ബുക്കിൽ പോസ്റ്റ് ചെയ്തു!")
         posted.append(data.get("topic_title", data["headline"]))
         save_posted(posted)
+    else:
+        print("\n❌ FAILED: ഫേസ്ബുക്കിൽ പോസ്റ്റ് ചെയ്യാൻ സാധിച്ചില്ല!")
+        err = res.get("error", {}) if isinstance(res, dict) else {}
+        if isinstance(err, dict):
+            print(f"   Error Type    : {err.get('type')}")
+            print(f"   Error Code    : {err.get('code')}")
+            print(f"   Error Subcode : {err.get('error_subcode')}")
+            print(f"   Error Message : {err.get('message')}")
+            print(f"   FB Trace ID   : {err.get('fbtrace_id')}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
